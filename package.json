@@ -1,19 +1,21 @@
 {
   "name": "gh-worktree-gc",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Prune merged/stale git worktrees safely — clean-only, never loses work. Catches squash/rebase merges via gh. Keeps multi-agent fleets from drowning in worktrees.",
   "type": "module",
   "bin": {
-    "gh-worktree-gc": "src/worktree-gc.mjs"
+    "gh-worktree-gc": "dist/worktree-gc.mjs"
   },
   "exports": {
-    ".": "./src/worktree-gc.mjs"
+    ".": "./dist/worktree-gc.mjs"
   },
   "files": [
-    "src/worktree-gc.mjs",
+    "dist/worktree-gc.mjs",
     "hooks/post-merge"
   ],
   "scripts": {
+    "build": "esbuild src/worktree-gc.mjs --minify --format=esm --platform=node --legal-comments=none --outfile=dist/worktree-gc.mjs && chmod +x dist/worktree-gc.mjs",
+    "prepack": "npm run build",
     "test": "node --test"
   },
   "engines": {
@@ -40,5 +42,8 @@
   },
   "homepage": "https://github.com/codyrobertson/gh-worktree-gc#readme",
   "author": "Mackenzie Robertson <digitalcody@gmail.com>",
-  "license": "MIT"
+  "license": "MIT",
+  "devDependencies": {
+    "esbuild": "^0.28.1"
+  }
 }

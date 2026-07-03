@@ -5,7 +5,7 @@ import { mkdtempSync, symlinkSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { classify, parseWorktrees, protectedReasonFor, resolveDefaultBase } from "../src/worktree-gc.mjs";
+import { classify, parseWorktrees, protectedReasonFor, resolveDefaultBase, parseAges } from "../src/worktree-gc.mjs";
 
 const SRC = resolve(dirname(fileURLToPath(import.meta.url)), "../src/worktree-gc.mjs");
 const base = { merged: false, dirty: false, detached: false, ageDays: 0, staleDays: 14, protectedReason: null, force: false, mergedOnly: false };
@@ -85,6 +85,15 @@ test("resolveDefaultBase reads origin/HEAD, falls back to main/master", () => {
     return { status: 1, stdout: "" };
   });
   assert.equal(fellBack, "origin/master");
+});
+
+test("parseAges maps branch -> commit unix time from one for-each-ref, skips junk", () => {
+  const ages = parseAges("main 1700000000\nfix/12-a 1699000000\n\ngarbage-no-ts\nspaced name 1698000000");
+  assert.equal(ages.get("main"), 1700000000);
+  assert.equal(ages.get("fix/12-a"), 1699000000);
+  assert.equal(ages.get("spaced name"), 1698000000); // lastIndexOf split tolerates spaces in refname
+  assert.equal(ages.has("garbage-no-ts"), false);
+  assert.equal(ages.size, 3);
 });
 
 test("CLI runs when invoked through a symlinked bin (npm/pnpm install shape)", () => {

@@ -30,12 +30,13 @@
 //   flags: --base <ref> (default: the remote's default branch), --no-fetch,
 //          --no-gh (skip PR-merge detection), --include-external, --quiet
 
-import { spawnSync } from "node:child_process";
+import { spawnSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { realpathSync } from "node:fs";
 
 const DEFAULT_STALE_DAYS = 14;
 const DEFAULT_PR_LIMIT = 300;
+const DIRTY_CONCURRENCY = 16;
 // Ephemeral/throwaway locations we never touch unless --include-external.
 const EXTERNAL_PATTERNS = [/^\/private\/tmp\//, /^\/tmp\//, /^\/var\/folders\//];
 
@@ -47,9 +48,39 @@ function git(args, opts = {}) {
   return { status: result.status, stdout: (result.stdout || "").trim(), stderr: (result.stderr || "").trim() };
 }
 
-function isAncestor(ancestor, descendant) {
-  if (!ancestor || !descendant) return false;
-  return git(["merge-base", "--is-ancestor", ancestor, descendant], { allowFail: true }).status === 0;
+// Async git — lets independent reads (worktree list, branch --merged, ages) and the
+// per-worktree dirty scans run CONCURRENTLY instead of blocking one-at-a-time.
+function gitAsync(args) {
+  return new Promise((resolve) => {
+    let out = "", err = "";
+    const p = spawn("git", args);
+    p.stdout.on("data", (d) => (out += d));
+    p.stderr.on("data", (d) => (err += d));
+    p.on("close", (status) => resolve({ status, stdout: out.trim(), stderr: err.trim() }));
+    p.on("error", () => resolve({ status: -1, stdout: "", stderr: "spawn failed" }));
+  });
+}
+// Bounded-concurrency map — N dirty scans in flight at once, not all 500 at once.
+async function pmap(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const worker = async () => { while (next < items.length) { const i = next++; out[i] = await fn(items[i], i); } };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
+}
+
+// Batched ages: ONE `git for-each-ref` gives every local branch's commit time, so we
+// never spawn a `git log` per worktree. Pure/tested.
+export function parseAges(stdout) {
+  const ages = new Map();
+  for (const line of stdout.split("\n")) {
+    const sp = line.lastIndexOf(" ");
+    if (sp < 0) continue;
+    const name = line.slice(0, sp).trim();
+    const ts = Number(line.slice(sp + 1));
+    if (name && Number.isFinite(ts)) ages.set(name, ts);
+  }
+  return ages;
 }
 
 // Resolve the remote's default branch (origin/HEAD → origin/main|master|…), so we
@@ -65,10 +96,14 @@ export function resolveDefaultBase(runGit = git) {
 
 // Merged PR head branches from GitHub — the signal that catches squash/rebase merges.
 // Returns a Set of branch names, or null if gh is unavailable (caller falls back to ancestry).
-function ghMergedBranches(limit = DEFAULT_PR_LIMIT) {
-  const r = spawnSync("gh", ["pr", "list", "--state", "merged", "--limit", String(limit), "--json", "headRefName", "--jq", ".[].headRefName"], { encoding: "utf8" });
-  if (r.status !== 0) return null;
-  return new Set((r.stdout || "").split("\n").map((s) => s.trim()).filter(Boolean));
+function ghMergedBranchesAsync(limit = DEFAULT_PR_LIMIT) {
+  return new Promise((resolve) => {
+    let out = "";
+    const p = spawn("gh", ["pr", "list", "--state", "merged", "--limit", String(limit), "--json", "headRefName", "--jq", ".[].headRefName"]);
+    p.stdout.on("data", (d) => (out += d));
+    p.on("close", (code) => resolve(code !== 0 ? null : new Set(out.split("\n").map((s) => s.trim()).filter(Boolean))));
+    p.on("error", () => resolve(null));
+  });
 }
 
 // Pure classifier — unit-tested without touching git.
@@ -143,31 +178,62 @@ function parseArgs(argv) {
   return opts;
 }
 
-function plan(opts, nowMs = Date.now()) {
+async function plan(opts, nowMs = Date.now()) {
   let base = opts.base || resolveDefaultBase();
   if (git(["rev-parse", "--verify", "--quiet", base], { allowFail: true }).status !== 0) {
     base = resolveDefaultBase();
   }
-  const entries = parseWorktrees(git(["worktree", "list", "--porcelain"]).stdout);
-  const mainPath = entries[0]?.path;
-  const currentPath = git(["rev-parse", "--show-toplevel"]).stdout;
-  const mergedSet = opts.gh ? ghMergedBranches() : null;
 
-  const items = entries.map((entry) => {
+  // Every whole-repo read is independent, so fire them CONCURRENTLY (one spawn each,
+  // not one-per-worktree): worktree list, merged-by-ancestry (`git branch --merged`,
+  // was N × merge-base), all branch ages (`for-each-ref`, was N × git log), the
+  // toplevel, and the merged-PR set from gh (catches squash/rebase).
+  const [wtRaw, mergedRaw, agesRaw, topRaw, mergedSet] = await Promise.all([
+    gitAsync(["worktree", "list", "--porcelain"]),
+    gitAsync(["branch", "--merged", base, "--format=%(refname:short)"]),
+    gitAsync(["for-each-ref", "--format=%(refname:short) %(committerdate:unix)", "refs/heads/"]),
+    gitAsync(["rev-parse", "--show-toplevel"]),
+    opts.gh ? ghMergedBranchesAsync() : Promise.resolve(null),
+  ]);
+  const entries = parseWorktrees(wtRaw.stdout);
+  const mainPath = entries[0]?.path;
+  const currentPath = topRaw.stdout;
+  const ancestryMerged = new Set(mergedRaw.stdout.split("\n").map((s) => s.trim()).filter(Boolean));
+  const ages = parseAges(agesRaw.stdout);
+
+  // Pass 1 (pure, no spawns): protection, merged, age, and which worktrees need a
+  // dirty scan. Dirtiness only ever BLOCKS a removal, so we scan ONLY removal
+  // candidates — active worktrees are kept regardless of dirtiness.
+  const pre = entries.map((entry) => {
     const protectedReason = protectedReasonFor(entry, { mainPath, currentPath, includeExternal: opts.includeExternal });
-    let dirty = false, merged = false, ageDays = null;
+    let merged = false, ageDays = null;
     if (!protectedReason) {
-      dirty = git(["-C", entry.path, "status", "--porcelain"], { allowFail: true }).stdout.length > 0;
-      const branchMerged = Boolean(entry.branch) && mergedSet?.has(entry.branch);
-      merged = branchMerged || (Boolean(entry.branch) && isAncestor(entry.head, base));
-      const ct = git(["log", "-1", "--format=%ct", entry.head], { allowFail: true }).stdout;
+      merged = Boolean(entry.branch) && (Boolean(mergedSet?.has(entry.branch)) || ancestryMerged.has(entry.branch));
+      if (entry.branch && ages.has(entry.branch)) ageDays = (nowMs / 1000 - ages.get(entry.branch)) / 86400;
+    }
+    const wouldRemove = !protectedReason && (merged || (!opts.mergedOnly && ageDays != null && ageDays >= opts.staleDays));
+    const needDirty = !protectedReason && (wouldRemove || entry.detached);
+    return { entry, protectedReason, merged, ageDays, needDirty };
+  });
+
+  // Pass 2: the slow per-worktree `git status` scans, run CONCURRENTLY (bounded).
+  const targets = pre.filter((p) => p.needDirty);
+  const dirtyOut = await pmap(targets, DIRTY_CONCURRENCY, (p) => gitAsync(["-C", p.entry.path, "status", "--porcelain"]));
+  const dirtyByPath = new Map(targets.map((p, i) => [p.entry.path, dirtyOut[i].stdout.length > 0]));
+
+  const items = pre.map((p) => {
+    const { entry, protectedReason } = p;
+    let ageDays = p.ageDays;
+    if (!protectedReason && ageDays == null && entry.detached && entry.head) {
+      const ct = git(["log", "-1", "--format=%ct", entry.head], { allowFail: true }).stdout; // detached only (rare)
       if (ct) ageDays = (nowMs / 1000 - Number(ct)) / 86400;
     }
+    const dirty = dirtyByPath.get(entry.path) || false;
     const decision = classify({
-      merged, dirty, detached: entry.detached, ageDays,
+      merged: p.merged, dirty, detached: entry.detached, ageDays,
       staleDays: opts.staleDays, protectedReason, force: opts.force, mergedOnly: opts.mergedOnly,
     });
-    return { ...entry, dirty, merged, ageDays, ...decision };
+    return { ...entry, dirty, merged: p.merged, ageDays, ...decision };
   });
   return { base, mainPath, items, ghUsed: mergedSet != null };
 }
@@ -192,7 +258,7 @@ function apply(items) {
   return done;
 }
 
-function main(argv) {
+async function main(argv) {
   const opts = parseArgs(argv);
   if (opts.help) {
     console.log("gh-worktree-gc — prune merged/stale git worktrees safely. See the file header or README for flags.");
@@ -200,7 +266,7 @@ function main(argv) {
   }
   if (opts.fetch) git(["fetch", "--quiet", "origin"], { allowFail: true });
 
-  const { base, mainPath, items, ghUsed } = plan(opts);
+  const { base, mainPath, items, ghUsed } = await plan(opts);
 
   if (opts.json) {
     console.log(JSON.stringify({ apply: opts.apply, base, ghUsed, items }, null, 2));
@@ -241,6 +307,7 @@ function isCliEntry() {
 }
 
 if (isCliEntry()) {
-  try { process.exit(main(process.argv.slice(2))); }
-  catch (err) { console.error(`gh-worktree-gc: ${err.message}`); process.exit(1); }
+  main(process.argv.slice(2))
+    .then((code) => process.exit(code))
+    .catch((err) => { console.error(`gh-worktree-gc: ${err.message}`); process.exit(1); });
 }

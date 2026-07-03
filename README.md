@@ -30,7 +30,7 @@ Zero runtime dependencies. One small file. `gh` is optional (used only to catch 
 
 "Merged" is detected two ways and OR'd together:
 
-1. **git ancestry** (`merge-base --is-ancestor`) — fast, local, no network.
+1. **git ancestry** (`git branch --merged <base>`, one batched call) — fast, local, no network.
 2. **merged PR head branches** from `gh pr list --state merged` — when `gh` is available.
 
 That second signal is the important one: a **squash or rebase merge** creates *new* commits on the base that are **not ancestors** of your branch, so a pure `git` check thinks the branch was never merged and leaves the worktree behind forever. Pulling the merged-PR list from GitHub catches exactly those. If `gh` isn't installed or authed, it silently falls back to ancestry-only (pass `--no-gh` to force that).
