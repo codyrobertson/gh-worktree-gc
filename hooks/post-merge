@@ -1,0 +1,30 @@
+#!/bin/sh
+set -eu
+#
+# gh-worktree-gc post-merge hook — opt-in worktree GC after a LOCAL merge lands on
+# the default branch. Non-fatal: a GC hiccup never blocks your git operation.
+#
+# Enable:  git config worktreeGc.enable true
+# Disable: git config --unset worktreeGc.enable
+#
+# NOTE: most merges happen on GitHub (PR squash/rebase-merge), which this hook can
+# NOT see. This only covers local `git merge`. The reliable catch-all for GitHub
+# merges is running `gh-worktree-gc --apply` periodically (cron / after a sync) —
+# it uses gh to find merged PR branches that local ancestry would miss.
+
+[ "$(git config --bool worktreeGc.enable 2>/dev/null || echo false)" = "true" ] || exit 0
+
+branch="$(git symbolic-ref --short -q HEAD || echo)"
+default="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##' || echo)"
+[ -n "$default" ] && [ "$branch" = "$default" ] || exit 0
+
+ROOT="$(git rev-parse --show-toplevel)"
+if [ -x "$ROOT/node_modules/.bin/gh-worktree-gc" ]; then
+  BIN="$ROOT/node_modules/.bin/gh-worktree-gc"
+else
+  BIN="npx --no-install gh-worktree-gc"
+fi
+
+# --merged-only + --no-fetch + --base HEAD: only prune worktrees merged into what we
+# just merged into; keep it quiet and never fatal.
+$BIN --apply --merged-only --no-fetch --base HEAD --quiet || true
